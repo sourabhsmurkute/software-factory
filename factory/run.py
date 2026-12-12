@@ -218,6 +218,18 @@ def progress() -> None:
 
 
 # ---------- stage: recon ----------
+def tool_note() -> str:
+    """Tell recon which commands really exist here, so it never guesses a tool that is not on PATH."""
+    found = []
+    for tool in ("py -3", "python", "python3", "node", "npm", "npx", "pnpm", "yarn", "docker", "uv", "go", "java"):
+        code, out = tools.run_cmd(f"{tool} --version", timeout=30)
+        if code == 0 and out.strip():
+            found.append(f"- `{tool}`: {out.strip().splitlines()[0][:60]}")
+    return ("\n\nENVIRONMENT: only these commands are available on PATH (anything else is NOT installed):\n"
+            + "\n".join(found) + "\nRun Python tools through the interpreter that exists, e.g. `<python> -m pytest`, "
+            "never a bare `pytest` or `pip`.")
+
+
 def database_note() -> str:
     """Docker may be unavailable (e.g. blocked on a company laptop): then use an external DATABASE_URL instead."""
     if tools.run_cmd("docker info", timeout=30)[0] == 0:
@@ -244,7 +256,7 @@ def stage_recon() -> None:
     src = sorted((f for f in files if Path(f).suffix in SRC_EXT), key=rank)
     picks = config[:14] + [f for f in src if not is_test(f)][:6] + [f for f in src if is_test(f)][:3]
     context = "FILE TREE:\n" + "\n".join(files) + "".join(f"\n\n=== {f} ===\n{tools.read_file(f, 4000)}" for f in picks)
-    context += f"\n\nREQUIREMENT (for context only):\n{S.requirement}" + database_note()
+    context += f"\n\nREQUIREMENT (for context only):\n{S.requirement}" + tool_note() + database_note()
 
     def check(r: Recon):
         if not r.test_cmd.strip():
@@ -262,9 +274,12 @@ def stage_recon() -> None:
                 continue
             reporter.update(now=f"recon: baseline {c}: {cmd}")
             code, out = tools.run_cmd(cmd, timeout=900)
-            if c == "test" and (code in (124, 127, 9009) or re.search(r"not recognized|command not found", out)):
-                return False, f"test command `{cmd}` could not run (exit {code}):\n{tail(out, 30)}"
-            base[c] = {"exit": code, **(counts(out) if c == "test" else {}), "tail": tail(out, 12)}
+            n = counts(out)
+            if c == "test" and (code in (124, 127, 9009) or re.search(r"not recognized|command not found", out)
+                                or (code != 0 and n["passed"] + n["failed"] == 0)):
+                return False, (f"test command `{cmd}` failed without running any test (exit {code}); fix the command "
+                               f"or add what it needs to install_cmd:\n{tail(out, 30)}")
+            base[c] = {"exit": code, **(n if c == "test" else {}), "tail": tail(out, 12)}
         S.baseline = base
         t = base["test"]
         reporter.update(tests={"passed": t["passed"], "failed": t["failed"]})
