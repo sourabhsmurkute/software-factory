@@ -4,3 +4,4 @@ __pycache__/
 inbox/*
 !inbox/.gitkeep
 work/
+demo/

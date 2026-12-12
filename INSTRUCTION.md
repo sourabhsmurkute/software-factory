@@ -35,6 +35,7 @@ Useful flags:
 | `--resume` | after a crash or a restart, continue the last run in that repo instead of starting again |
 | `--watch 60` | after finishing, keep picking up new GitHub issues for 60 more minutes |
 | `--no-push` | commit only |
+| `--no-report` | send nothing to the status board (for practice runs) |
 
 Exit codes: `0` everything delivered and green, `1` finished but something is missing (see FACTORY.md),
 `2` stopped (restart with `--resume`).

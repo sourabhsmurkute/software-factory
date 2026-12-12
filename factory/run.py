@@ -705,10 +705,13 @@ def main() -> int:
     ap.add_argument("--headless", action="store_true", help="never wait for a human; no UI")
     ap.add_argument("--ui", type=int, metavar="PORT", help="serve a local status/control page on this port")
     ap.add_argument("--no-push", action="store_true", help="commit but never push")
+    ap.add_argument("--no-report", action="store_true", help="do not send anything to the status board")
     ap.add_argument("--watch", type=int, default=0, metavar="MIN", help="after done, keep picking up new issues")
     args = ap.parse_args()
     sys.stdout.reconfigure(errors="replace")
     OPT.headless = args.headless
+    if args.no_report:
+        os.environ["REPORT_URL"] = ""
     (INBOX / "processed").mkdir(parents=True, exist_ok=True)
 
     if args.github:

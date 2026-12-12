@@ -8,3 +8,6 @@ stable and add new criteria with new ids.
 If something is ambiguous in a way that changes what gets built, add up to 3 short questions for a human in
 `questions`, and in `assumptions` say exactly what you will build if nobody answers. Do not ask about anything
 the repo or requirement already answers. Leave both empty when the requirement is clear.
+ALWAYS fill `assumptions` with every interpretation you made of anything vague (behaviour on errors, limits,
+edge cases, naming, UX), even when you did not need to ask: one line each, "X, because Y". These decisions are
+written into FACTORY.md for the judges, so an empty list means you made no choices at all.
