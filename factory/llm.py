@@ -64,8 +64,8 @@ def chat_json(messages: list[dict], model: type[BaseModel], tag: str = "chat") -
                         f"Respond with ONLY a JSON object (no prose, no fences) matching this JSON schema:\n{schema}"}]
     for attempt in range(2):
         raw = chat(msgs, tag=tag)
-        try:
-            return model.model_validate_json(extract_json(raw))
+        try:  # strict=False: accept raw newlines/tabs inside strings, a common slip of smaller models
+            return model.model_validate(json.loads(extract_json(raw), strict=False))
         except (ValidationError, ValueError) as e:
             LOG.warning("invalid JSON from LLM (attempt %d): %s", attempt + 1, str(e)[:300])
             if attempt == 1:
