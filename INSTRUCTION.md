@@ -20,7 +20,7 @@ Edit `.env`:
 Write the problem statement to a markdown file, then:
 
 ```bash
-# a GitHub repo (private is fine): clones into work/, commits and pushes to main as "Software Factory"
+# a GitHub repo (private is fine): clones into a short folder (~/fw/<repo>), commits and pushes to main as "Software Factory"
 python factory/run.py --github OWNER/REPO --requirement problem.md
 
 # or a local checkout (pushes to origin/main if it has a remote; add --no-push to only commit)

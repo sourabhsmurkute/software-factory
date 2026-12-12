@@ -700,7 +700,8 @@ def main() -> int:
     src.add_argument("--github", metavar="OWNER/REPO", help="clone this (private) GitHub repo, push to its main")
     src.add_argument("--repo", metavar="PATH", help="work on a local checkout")
     ap.add_argument("--requirement", required=True, help="problem statement (markdown file)")
-    ap.add_argument("--workdir", default=str(BASE / "work"), help="where --github repos are cloned")
+    ap.add_argument("--workdir", default=str(Path.home() / "fw"),
+                    help="where --github repos are cloned (short path: Windows limits path length)")
     ap.add_argument("--resume", action="store_true", help="continue the last run in this repo after a restart")
     ap.add_argument("--headless", action="store_true", help="never wait for a human; no UI")
     ap.add_argument("--ui", type=int, metavar="PORT", help="serve a local status/control page on this port")

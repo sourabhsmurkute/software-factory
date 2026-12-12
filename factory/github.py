@@ -19,9 +19,9 @@ def clone(repo: str, dest: str) -> tuple[bool, str]:
     token = os.getenv("GITHUB_TOKEN", "")
     if token:
         tools.SECRETS.append(token)
-        cmd = f'git clone "https://x-access-token:{token}@github.com/{repo}.git" "{dest}"'
+        cmd = f'git -c core.longpaths=true clone "https://x-access-token:{token}@github.com/{repo}.git" "{dest}"'
     else:
-        cmd = f'{GH} repo clone {repo} "{dest}"'
+        cmd = f'{GH} repo clone {repo} "{dest}" -- -c core.longpaths=true'
     r = subprocess.run(cmd, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
     tools.set_root(dest)
     return r.returncode == 0, tools.mask(r.stdout + r.stderr)[-500:]
