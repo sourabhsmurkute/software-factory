@@ -9,7 +9,8 @@ SKIP_DIRS = {".git", "node_modules", "venv", ".venv", "env", "build", "dist", "t
              ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".next", ".idea", ".vscode", "coverage"}
 ROOT = Path(".").resolve()
 LOG = logging.getLogger("factory")
-SECRETS: list[str] = [v for v in (os.getenv("DATABASE_URL"),) if v]  # masked in every log line and output
+SECRETS: list[str] = [v for k in ("DATABASE_URL", "LLM_API_KEY", "REPORT_TOKEN", "GITHUB_TOKEN")
+                     if len(v := os.getenv(k, "")) > 6]  # masked in every log line and output
 
 
 def mask(text: str) -> str:

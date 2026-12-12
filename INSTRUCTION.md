@@ -70,7 +70,7 @@ Every answer, change request and restart is counted as a human intervention and 
 ## 5. Try it without a model
 ```bash
 python tests/mock_llm.py 8765        # scripted model + status board stand-in
-# in .env: LLM_BASE_URL=http://127.0.0.1:8765 and REPORT_URL=http://127.0.0.1:8765/report/v1/events
+# (the tests override .env, so your real tokens are never used)
 python -m pytest tests/test_units.py
 bash tests/e2e.sh                    # local repo, GitHub flow, questions, replan, resume
 ```
