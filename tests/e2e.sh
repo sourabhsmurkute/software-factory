@@ -3,7 +3,7 @@
 # Start the mock first:  python tests/mock_llm.py 8765
 set -u
 # Force the mock: these override whatever real endpoints and tokens are in .env.
-export LLM_BASE_URL=http://127.0.0.1:8765 LLM_API_KEY=mock LLM_MODEL=mock-model REPORT_URL=http://127.0.0.1:8765/report/v1/events REPORT_TOKEN=test-token DATABASE_URL= CLARIFY_TIMEOUT_SEC=20 GITHUB_TOKEN=
+export LLM_BASE_URL=http://127.0.0.1:8765 LLM_API_KEY=mock LLM_MODEL=mock-model REPORT_URL=http://127.0.0.1:8765/report/v1/events REPORT_TOKEN=test-token DATABASE_URL= CLARIFY_TIMEOUT_SEC=20 GITHUB_TOKEN= LLM_RETRY_SEC=1
 PY=${PY:-python}; T=$(mktemp -d); ROOT=$(pwd -W 2>/dev/null || pwd)
 export FAKE_GH_DIR="$T/gh" GH_CMD="$PY $ROOT/tests/fake_gh.py"; mkdir -p "$FAKE_GH_DIR"
 mode() { curl -s -X POST localhost:8765/mode -d "$1" >/dev/null; }

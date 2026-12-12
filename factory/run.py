@@ -171,9 +171,12 @@ def ui_rules() -> str:
 
 
 def ask(role: str, user: str, model: type[BaseModel], rules: bool = False) -> BaseModel:
-    system = (HERE / "prompts" / f"{role}.md").read_text(encoding="utf-8").replace("{os}", platform.system())
-    if rules:
-        system += "\n\n" + (HERE / "standards.md").read_text(encoding="utf-8") + ui_rules()
+    """The system prompt starts with the same project context on every call, so the server's prompt cache
+    can reuse it; the role's own instructions come last."""
+    shared = f"PROJECT CONTEXT\n{S.recon_md}\n\n" if S.recon_md else ""
+    shared += (HERE / "standards.md").read_text(encoding="utf-8") + (ui_rules() if rules else "")
+    role_prompt = (HERE / "prompts" / f"{role}.md").read_text(encoding="utf-8").replace("{os}", platform.system())
+    system = f"{shared}\n\n----- YOUR ROLE -----\n{role_prompt}"
     reporter.update(agents_active=1)
     try:
         return llm.chat_json([{"role": "system", "content": system}, {"role": "user", "content": user}], model, tag=role)
@@ -197,7 +200,7 @@ def counts(output: str) -> dict:
 
 
 def show(paths) -> str:
-    return "".join(f"\n=== {p} ===\n{tools.read_file(p) or '(new file)'}\n" for p in paths)
+    return "".join(f"\n=== {p} ===\n{tools.read_file(p, 120000) or '(new file)'}\n" for p in paths)
 
 
 def log_human(kind: str, text: str, intervention: bool = True) -> None:
@@ -300,7 +303,7 @@ def check_coverage(needed: set[str]):
 
 
 def write_spec() -> Spec:
-    return gated("spec", lambda fb: ask("spec", f"REQUIREMENT:\n{S.requirement}\n\nRECON:\n{S.recon_md}{fb}", Spec),
+    return gated("spec", lambda fb: ask("spec", f"REQUIREMENT:\n{S.requirement}{fb}", Spec),
                  check_spec)
 
 
@@ -314,7 +317,7 @@ def stage_spec() -> None:
 
 def stage_plan() -> None:
     reporter.stage("plan", f"Planning tasks for {len(S.spec.criteria)} criteria")
-    plan = gated("plan", lambda fb: ask("planner", f"SPEC:\n{S.spec.model_dump_json(indent=2)}\n\nRECON:\n{S.recon_md}{fb}",
+    plan = gated("plan", lambda fb: ask("planner", f"SPEC:\n{S.spec.model_dump_json(indent=2)}{fb}",
                                         Plan), check_coverage({c.id for c in S.spec.criteria}))
     for t in plan.tasks:
         t.source = "requirement"
@@ -372,7 +375,7 @@ def change_request(text: str, name: str, source: str) -> None:
         plan = gated("plan:cr", lambda fb: ask("planner", f"Plan tasks ONLY for these new/changed criteria:\n"
                                                f"{json.dumps([c.model_dump() for c in changed], indent=2)}\n\n"
                                                f"EXISTING TASKS:\n{json.dumps([t.title for t in S.tasks])}\n\n"
-                                               f"RECON:\n{S.recon_md}{fb}", Plan), check_coverage({c.id for c in changed}))
+                                               f"{fb}", Plan), check_coverage({c.id for c in changed}))
         for t in plan.tasks:
             t.id, t.source = f"{name}-{t.id}", source
         S.tasks += plan.tasks
@@ -451,7 +454,7 @@ def run_task(task: Task) -> None:
     n_done = sum(t.status == "done" for t in S.tasks)
     reporter.stage("build", f"{task.id} ({n_done + 1}/{len(S.tasks)}): {task.title}")
     crits = [c.model_dump() for c in S.spec.criteria if c.id in task.criteria_ids]
-    ctx = f"RECON:\n{S.recon_md}\n\nTASK:\n{task.model_dump_json(include={'id', 'title', 'files_to_change', 'test_to_write'})}" \
+    ctx = f"TASK:\n{task.model_dump_json(include={'id', 'title', 'files_to_change', 'test_to_write'})}" \
           f"\n\nACCEPTANCE CRITERIA:\n{json.dumps(crits, indent=2)}"
     rules = any(Path(f).suffix in UI_EXT for f in task.files_to_change)
     existing_tests = [f for f in tools.list_dir(max_files=2000) if is_test(f) and Path(f).suffix in SRC_EXT]
@@ -537,7 +540,7 @@ def replan(task: Task, error: str) -> None:
     try:
         plan = gated("replan", lambda fb: ask("planner", f"REPLAN this failed task (same error repeated):\n"
                                               f"{task.model_dump_json(indent=2)}\n\nERROR:\n{tail(error, 150)}\n\n"
-                                              f"SPEC:\n{S.spec.model_dump_json()}\n\nRECON:\n{S.recon_md}{fb}", Plan),
+                                              f"SPEC:\n{S.spec.model_dump_json()}{fb}", Plan),
                      check_coverage(set(task.criteria_ids)))
     except RuntimeError:
         task.status = "failed"
@@ -623,7 +626,7 @@ def stage_docs(final: dict) -> None:
     done = [t.title for t in S.tasks if t.status == "done"]
     try:
         d = ask("docs", f"FEATURE SPEC:\n{S.spec.model_dump_json(indent=2)}\n\nDONE TASKS:\n{json.dumps(done)}\n\n"
-                        f"RECON:\n{S.recon_md}\n\nCURRENT README.md:\n{readme}", Docs)
+                        f"CURRENT README.md:\n{readme}", Docs)
         if len(d.readme) >= 0.8 * len(readme):  # refuse a README that silently dropped content
             tools.write_file("README.md", d.readme)
     except RuntimeError as e:

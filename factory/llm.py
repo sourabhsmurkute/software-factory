@@ -10,7 +10,7 @@ from pydantic import BaseModel, ValidationError
 
 LOG = logging.getLogger("factory")
 STATS = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "latency_sec": 0.0, "estimated": 0}
-TIMEOUT = int(os.getenv("LLM_TIMEOUT_SEC", "300"))
+TIMEOUT = int(os.getenv("LLM_TIMEOUT_SEC", "900"))  # whole reply must arrive in time: ~12-15 tokens/s on shared GPUs
 PROMPT_DIR = None  # set by run.py: every prompt + reply is saved here (factory-logs/<run>/llm/)
 
 
@@ -18,7 +18,7 @@ def chat(messages: list[dict], temperature: float = 0.1, tag: str = "chat") -> s
     url = os.environ["LLM_BASE_URL"].rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {os.getenv('LLM_API_KEY', '')}"}
     body = {"model": os.environ["LLM_MODEL"], "messages": messages, "temperature": temperature}
-    for attempt in range(3):
+    for attempt in range(4):
         start = time.time()
         try:
             r = requests.post(url, json=body, headers=headers, timeout=TIMEOUT)
@@ -28,9 +28,9 @@ def chat(messages: list[dict], temperature: float = 0.1, tag: str = "chat") -> s
             break
         except (requests.RequestException, KeyError, IndexError, ValueError) as e:
             LOG.warning("LLM attempt %d failed: %s", attempt + 1, e)
-            if attempt == 2:
-                raise RuntimeError(f"LLM call failed after 3 attempts: {e}") from e
-            time.sleep(2 * 2 ** attempt)  # 2s, 4s
+            if attempt == 3:
+                raise RuntimeError(f"LLM call failed after 4 attempts: {e}") from e
+            time.sleep(int(os.getenv("LLM_RETRY_SEC", "10")) * (attempt + 1))  # 502/503 = GPU busy: wait 10s, 20s, 30s
     latency = time.time() - start
     usage = data.get("usage") or {}
     if usage.get("prompt_tokens") is None:
