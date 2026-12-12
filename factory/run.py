@@ -215,6 +215,23 @@ def progress() -> None:
 
 
 # ---------- stage: recon ----------
+def database_note() -> str:
+    """Docker may be unavailable (e.g. blocked on a company laptop): then use an external DATABASE_URL instead."""
+    if tools.run_cmd("docker info", timeout=30)[0] == 0:
+        return ""
+    if os.getenv("DATABASE_URL"):
+        S.decisions.append("Docker is not available on this machine, so tests ran against the external database "
+                           "in DATABASE_URL; the repo's own docker compose setup was left unchanged")
+        return ("\n\nENVIRONMENT: Docker is NOT available here. A PostgreSQL database is already running and its "
+                "connection string is in the environment variable DATABASE_URL. setup_cmd must NOT start containers; "
+                "it should only migrate/reset/seed that database with the repo's own scripts. If the repo reads "
+                "a different variable name, map it from DATABASE_URL inside the command. Never write the URL into "
+                "repo files.")
+    S.stuck.append("Docker is not available and no DATABASE_URL was given: tests that need the database may fail")
+    return "\n\nENVIRONMENT: Docker is NOT available here and there is no database. Leave setup_cmd empty."
+
+
+
 def stage_recon() -> None:
     reporter.stage("recon", "Reading the repository")
     files = tools.list_dir(max_files=600)
@@ -224,7 +241,7 @@ def stage_recon() -> None:
     src = sorted((f for f in files if Path(f).suffix in SRC_EXT), key=rank)
     picks = config[:14] + [f for f in src if not is_test(f)][:6] + [f for f in src if is_test(f)][:3]
     context = "FILE TREE:\n" + "\n".join(files) + "".join(f"\n\n=== {f} ===\n{tools.read_file(f, 4000)}" for f in picks)
-    context += f"\n\nREQUIREMENT (for context only):\n{S.requirement}"
+    context += f"\n\nREQUIREMENT (for context only):\n{S.requirement}" + database_note()
 
     def check(r: Recon):
         if not r.test_cmd.strip():

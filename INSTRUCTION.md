@@ -12,6 +12,8 @@ Edit `.env`:
 - `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`: any OpenAI-compatible endpoint with a free/open-weight model.
 - `REPORT_URL`, `REPORT_TOKEN`: the status board endpoint and your team token (optional).
 - `GITHUB_TOKEN`: only if you are not logged in with `gh auth login`.
+- `DATABASE_URL`: only if Docker is not available on your machine (e.g. blocked by company policy): a Postgres
+  connection string, for example a free hosted Postgres. The repo's own Docker setup is left untouched.
 - Paste your code standards into `factory/standards.md`.
 
 ## 2. Start a job
