@@ -2,7 +2,7 @@
 import os, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "factory"))
-os.environ.update(LLM_BASE_URL="http://127.0.0.1:8765", LLM_MODEL="mock", REPORT_URL="http://127.0.0.1:8765/report")
+os.environ.update(LLM_BASE_URL="http://127.0.0.1:8765", LLM_MODEL="mock", REPORT_URL="http://127.0.0.1:8765/report/v1/events")
 import pytest, requests, llm, tools, reporter
 from pydantic import BaseModel
 
@@ -41,8 +41,10 @@ def test_tools_sandbox(tmp_path):
     assert tools.run_cmd("ping -n 5 127.0.0.1" if os.name == "nt" else "sleep 5", timeout=1)[0] == 124
 
 def test_reporter(tmp_path):
-    reporter.LOG_FILE = tmp_path / "progress.jsonl"
-    reporter.report("gate", stage="spec", status="pass", detail="ok")
-    assert '"stage": "spec"' in reporter.LOG_FILE.read_text()
-    got = requests.get("http://127.0.0.1:8765/").json()
-    assert got[-1]["event"] == "gate" and "llm_stats" in got[-1]
+    reporter.EVENT_LOG = tmp_path / "events.jsonl"
+    reporter.stage("spec", "writing criteria")
+    reporter.send("heartbeat")
+    assert '"stage": "spec"' in reporter.EVENT_LOG.read_text()
+    got = requests.get("http://127.0.0.1:8765/").json()[-1]
+    assert got["type"] == "heartbeat" and got["stage"] in got["stages"] and got["status"] == "working"
+    assert got["usage"]["by_model"][0]["model"] == "mock" and "llm_calls" in got["usage"]

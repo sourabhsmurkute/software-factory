@@ -1,44 +1,48 @@
 # Software factory
 
-An autonomous plan -> build -> test -> commit -> report loop, driven by a free, open-weight model behind any
-OpenAI-compatible API (Ollama locally, or the free tiers of OpenRouter / Groq). The factory writes all of the code;
-humans only give requirements, change requests and answers.
+Give it a repository and a problem statement; it plans, builds, tests, reviews, commits and pushes the feature on
+its own, using a free or open-weight model behind any OpenAI-compatible API. Humans only answer questions,
+file new stories and restart it.
 
-    pip install -r requirements.txt
-    cp .env.example .env          # pick a free model (see the options in the file)
-    python factory/run.py --repo <path> --requirement <file.md>             # waits briefly for answers to questions
-    python factory/run.py --repo <path> --requirement <file.md> --headless  # never waits: for CI / testing
-    python factory/run.py --repo <path> --requirement <file.md> --ui 8080   # plus a local web page
+```bash
+pip install -r requirements.txt && cp .env.example .env   # then pick a model in .env
+python factory/run.py --github OWNER/REPO --requirement problem.md
+```
 
-## Stages
-Each stage writes a handoff to `handoffs/<run-id>/` and must pass a gate (logged in `gates.log` and reported).
+See **[INSTRUCTION.md](INSTRUCTION.md)** for how to start a job and follow it through each stage.
 
-| stage | handoff | gate |
-|---|---|---|
-| 0 recon | `00-recon.md` | the detected test command really runs; baseline pass/fail recorded |
-| 1 spec | `01-spec.json` (+ `01-questions.md`) | valid schema, at least 1 acceptance criterion |
-| 2 plan | `02-plan.json` | every criterion is covered by a task |
-| 3 build | `03-build-<task>.json` | per task: tester writes a test first, builder implements, fixer retries until tests + lint pass |
-| 4 report | `04-report.md` | final tests green and every criterion delivered (exit code 0) |
+## How it works
+`clone -> recon -> spec -> clarify -> plan -> [build -> review -> ship] per task -> browser -> docs`
 
-- **Commits:** each run works on a new branch `factory/<run-id>` in the target repo (a repo is initialised if
-  needed) and commits every finished task as "Software Factory". Failed tasks are rolled back so the branch stays green.
-  A task that repeats the same error is replanned once.
-- **Logging:** `factory.log` (every LLM call with tokens/latency, every command, every file written),
-  `progress.jsonl` (every event, also POSTed to `REPORT_URL`, plus a heartbeat every `REPORT_INTERVAL_SEC`)
-  and `human_inputs.log` (every requirement, change request and answer a human gave).
-- **Change requests:** drop a `*.md` file into `inbox/` (or use the UI) at any time. It is merged into the spec and
-  planned as new tasks.
-- **Clarifying questions:** if the spec is ambiguous the factory writes `01-questions.md` and waits
-  `CLARIFY_TIMEOUT_SEC` for `inbox/answers.txt` (or an answer in the UI). With no answer, or with `--headless`,
-  it carries on using the assumptions it wrote down.
-- **Code standards:** put them in `factory/standards.md`; the tester, builder and fixer all get them.
+- **Recon** finds the exact install / setup (database) / test / typecheck / lint / build / start commands and runs
+  them once to record a baseline. Nothing that was green may turn red.
+- **Spec** writes Given/When/Then acceptance criteria. If the problem is unclear it asks a human (inbox file, UI or
+  status board shows `waiting_on_human`), or decides and writes the assumption down.
+- **Plan** makes small tasks (1-3 files each) that together cover every criterion.
+- **Build**: a tester agent writes the test first, a builder implements, a fixer repairs failures. A repeated error
+  triggers one replan; a task that still fails is rolled back so main stays green.
+- **Review**: a separate reviewer agent checks every diff before it is pushed.
+- **Ship**: commit under the factory's own git name and push to `main`. New GitHub issues are picked up between
+  tasks and closed when done.
+- **Browser**: starts the app, screenshots each screen with Playwright, runs the e2e tests.
+- **Docs**: updates the README and writes `FACTORY.md` (how it worked, how it tested, decisions, where it got stuck).
+- UI component libraries that ship agent rules (`node_modules/**/agents/llms.txt`) are fed to the UI agents.
 
-## Testing without a model
-    python tests/mock_llm.py 8765       # scripted OpenAI-compatible mock
-    # point .env at http://127.0.0.1:8765, then:
-    python -m pytest tests/test_units.py
-    bash tests/e2e.sh                   # happy path, change request, clarifying question, replan + rollback
+Every prompt, reply, command, gate and human input is written to `factory-logs/` in the target repo and
+committed. Status goes to a live board: the stage list at the start, a heartbeat every 60 seconds and `done` at
+the end.
+
+| file | role |
+|---|---|
+| `factory/run.py` | orchestrator / state machine, gates, resume |
+| `factory/llm.py` | OpenAI-compatible client: retries, token + latency stats, JSON validation, prompt logs |
+| `factory/tools.py` | repo-sandboxed file and shell tools, secret masking |
+| `factory/github.py` | clone, own git identity, commit, push, issues |
+| `factory/browser.py` | start the app, Playwright screenshots, e2e |
+| `factory/reporter.py` | status board events + local event log |
+| `factory/ui.py` | optional local web UI |
+| `factory/prompts/` | one prompt per agent role |
+| `factory/standards.md` | code standards given to every coding agent |
 
 ## License
 MIT

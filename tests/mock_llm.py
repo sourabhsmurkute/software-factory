@@ -13,7 +13,9 @@ RESPONSES = {
     "recon": {"stack": "Python 3.11, pytest", "structure": "calc.py at root, tests/ folder",
               "conventions": "snake_case, type hints, pytest functions", "install_cmd": "",
               "run_cmd": f"{PY} -c \"import calc\"", "test_cmd": f"{PY} -m pytest -q",
-              "lint_cmd": f"{PY} -m compileall -q calc.py", "key_files": ["calc.py", "tests/test_calc.py"]},
+              "lint_cmd": f"{PY} -m compileall -q calc.py", "build_cmd": f"{PY} -m compileall -q .",
+              "key_files": ["calc.py", "tests/test_calc.py"]},
+    "reviewer": {"approved": True, "issues": []},
     "spec": {"criteria": [{"id": "AC1", "given": "two numbers", "when": "subtract(a, b) is called", "then": "it returns a - b"}],
              "out_of_scope": ["CLI changes"]},
     "planner": {"tasks": [{"id": "T1", "title": "Add subtract()", "files_to_change": ["calc.py"], "criteria_ids": ["AC1"],
@@ -58,6 +60,8 @@ class Handler(BaseHTTPRequestHandler):
             REPORTS.append(body)
             return self._send({"ok": True})
         if self.path.startswith("/mode"):  # e.g. {"badfix": true} -> fixer never fixes (exercises replan)
+            MODE.clear() if body.get("reset") else None
+            COUNTS.clear() if body.get("reset") else None
             MODE.update(body)
             return self._send(MODE)
         system = body["messages"][0]["content"]
@@ -65,6 +69,17 @@ class Handler(BaseHTTPRequestHandler):
         role = system.split("# ROLE:")[1].split()[0].strip() if "# ROLE:" in system else "unknown"
         COUNTS[role] = COUNTS.get(role, 0) + 1
         out = dict(RESPONSES.get(role, {}))
+        if role == "planner" and MODE.get("planner_down"):  # simulate an outage -> run stops, then --resume
+            self.send_response(500)
+            self.end_headers()
+            return
+        if role == "recon" and MODE.get("browser"):
+            out = {**out, "start_cmd": f"{PY} -m http.server 8901", "app_url": "http://127.0.0.1:8901/"}
+        if role == "reviewer" and MODE.get("reject_once") and COUNTS[role] == 1:
+            out = {"approved": False, "issues": ["subtract has no docstring"]}
+        if role == "docs":
+            out = {"readme": user.split("CURRENT README.md:\n", 1)[-1].split("Respond with ONLY")[0].rstrip()
+                   + "\n\n## Calculator functions\n`add`, `subtract` (and `multiply` if requested).\n"}
         if role == "fixer" and MODE.get("badfix"):
             out = RESPONSES["builder"]
         if role == "spec" and MODE.get("ask") and "CLARIFICATIONS FROM A HUMAN" not in user:

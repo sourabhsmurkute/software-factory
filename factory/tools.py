@@ -9,6 +9,13 @@ SKIP_DIRS = {".git", "node_modules", "venv", ".venv", "env", "build", "dist", "t
              ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".next", ".idea", ".vscode", "coverage"}
 ROOT = Path(".").resolve()
 LOG = logging.getLogger("factory")
+SECRETS: list[str] = []  # tokens to mask in every log line and command output
+
+
+def mask(text: str) -> str:
+    for secret in SECRETS:
+        text = text.replace(secret, "***")
+    return text
 
 
 def set_root(path: str) -> None:
@@ -70,8 +77,26 @@ def run_cmd(cmd: str, timeout: int = 600) -> tuple[int, str]:
         r = subprocess.run(cmd, shell=True, cwd=ROOT, capture_output=True, text=True,
                            timeout=timeout, encoding="utf-8", errors="replace",
                            env={**os.environ, "CI": "true"})  # CI=true: jest/vitest/CRA run once, no watch mode
-        LOG.info("cmd exit=%s: %s", r.returncode, cmd[:200])
-        return r.returncode, (r.stdout or "") + (r.stderr or "")
+        LOG.info("cmd exit=%s: %s", r.returncode, mask(cmd)[:200])
+        return r.returncode, mask((r.stdout or "") + (r.stderr or ""))
     except subprocess.TimeoutExpired as e:
-        LOG.warning("cmd TIMEOUT %ss: %s", timeout, cmd[:200])
-        return 124, f"TIMEOUT after {timeout}s\n{e.stdout or ''}"
+        LOG.warning("cmd TIMEOUT %ss: %s", timeout, mask(cmd)[:200])
+        return 124, mask(f"TIMEOUT after {timeout}s\n{e.stdout or ''}")
+
+
+def start_bg(cmd: str, log_file: Path) -> subprocess.Popen:
+    """Start a long-running command (e.g. the app's dev server) in the repo, output to log_file."""
+    LOG.info("start background: %s", mask(cmd)[:200])
+    out = log_file.open("w", encoding="utf-8")
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    return subprocess.Popen(cmd, shell=True, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, creationflags=flags,
+                            env={**os.environ, "CI": "true", "BROWSER": "none"}, start_new_session=os.name != "nt")
+
+
+def stop_bg(proc: subprocess.Popen) -> None:
+    """Kill the background command and all its children."""
+    if os.name == "nt":
+        subprocess.run(f"taskkill /F /T /PID {proc.pid}", shell=True, capture_output=True)
+    else:
+        import signal
+        os.killpg(proc.pid, signal.SIGTERM)

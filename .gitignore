@@ -1,8 +1,6 @@
 .env
 __pycache__/
 .pytest_cache/
-handoffs/*
-!handoffs/.gitkeep
 inbox/*
 !inbox/.gitkeep
-human_inputs.log
+work/

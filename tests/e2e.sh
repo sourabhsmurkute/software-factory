@@ -1,18 +1,42 @@
 #!/usr/bin/env bash
-# Offline dry run of every scenario against the mock (start it first: python tests/mock_llm.py 8765).
-# Needs .env pointing at the mock (LLM_BASE_URL=http://127.0.0.1:8765).
+# Offline end-to-end runs of every scenario against the mock model and a fake GitHub.
+# Start the mock first:  python tests/mock_llm.py 8765
+# .env must point at it:  LLM_BASE_URL=http://127.0.0.1:8765  REPORT_URL=http://127.0.0.1:8765/report/v1/events
 set -u
-PY=${PY:-python}; T=$(mktemp -d)
+PY=${PY:-python}; T=$(mktemp -d); ROOT=$(pwd -W 2>/dev/null || pwd)
+export FAKE_GH_DIR="$T/gh" GH_CMD="$PY $ROOT/tests/fake_gh.py"; mkdir -p "$FAKE_GH_DIR"
 mode() { curl -s -X POST localhost:8765/mode -d "$1" >/dev/null; }
-run() {  # name expected_exit [extra args]
-  rm -rf "$T/$1"; cp -r tests/sample_repo "$T/$1"
-  $PY factory/run.py --repo "$T/$1" --requirement tests/requirement.md "${@:3}" | grep -E "gate:|change_request|question|commit:"
-  echo "EXIT=${PIPESTATUS[0]} (expected $2)"; (cd "$T/$1" && git log --oneline 2>/dev/null | head -3)
+fresh() { rm -rf "$T/$1"; cp -r tests/sample_repo "$T/$1"; }
+run() {  # expected_exit args...
+  local want=$1; shift
+  $PY factory/run.py --requirement tests/requirement.md "$@" > "$T/out.log" 2>&1; local got=$?
+  cp "$T/out.log" "$T/last.log"
+  grep -E "gate |event |QUESTIONS" "$T/out.log" | sed -E 's/^[0-9:]+ INFO +//' | cut -c1-140
+  [ "$got" = "$want" ] && echo "  -> OK exit $got" || { echo "  -> FAIL: exit $got, expected $want"; tail -20 "$T/out.log"; }
 }
-mode '{"badfix": false, "ask": false}'
-echo "== happy path (headless)"; run happy 0 --headless
-echo "== change request"; printf 'Also add multiply(a, b) returning a times b.\n' > inbox/cr-001.md; run cr 0 --headless
-echo "== clarifying question, headless -> assumptions"; mode '{"ask": true}'; run ask-headless 0 --headless
-echo "== clarifying question, answered"; (sleep 6; echo "Any number is fine." > inbox/answers.txt) & run ask-answered 0
-echo "== replan + rollback"; mode '{"ask": false, "badfix": true}'; run replan 1 --headless
-mode '{"badfix": false, "ask": false}'
+
+echo "== 1. local repo, headless, reviewer rejects once"; mode '{"reset": true, "reject_once": true}'
+fresh local; run 0 --repo "$T/local" --headless
+git -C "$T/local" log --format="  %an <%ae> | %s"; ls "$T/local"/factory-logs/*/llm | head -3 | sed 's/^/  prompt log: /'
+
+echo "== 2. GitHub: clone, pick up issue #7, push to main, close issue"; mode '{"reset": true}'
+git init -q --bare -b main "$FAKE_GH_DIR/origin.git"; fresh seed
+(cd "$T/seed" && git init -q -b main && git -c user.name=seed -c user.email=seed@example.com commit -qm init --allow-empty \
+  && git add -A && git -c user.name=seed -c user.email=seed@example.com commit -qm "sample app" && git push -q "$FAKE_GH_DIR/origin.git" main)
+echo '[{"number": 7, "title": "Add multiply", "body": "Also add multiply(a, b) returning a times b."}]' > "$FAKE_GH_DIR/issues.json"
+run 0 --github me/sample --workdir "$T/work" --headless
+git -C "$FAKE_GH_DIR/origin.git" log main --format="  %an <%ae> | %s"
+echo "  closed issues: $(cat "$FAKE_GH_DIR/closed.log" 2>/dev/null)"
+echo "  on main: $(git -C "$FAKE_GH_DIR/origin.git" ls-tree --name-only main | tr '\n' ' ')"
+
+echo "== 3. clarifying question answered by a human"; mode '{"reset": true, "ask": true}'
+fresh ask; (sleep 6; echo "Any number is fine." > inbox/answers.txt) & run 0 --repo "$T/ask"
+
+echo "== 4. fixer never fixes -> replan once -> roll back"; mode '{"reset": true, "badfix": true}'
+fresh replan; run 1 --repo "$T/replan" --headless
+(cd "$T/replan" && $PY -m pytest -q 2>&1 | tail -1 | sed 's/^/  repo still green: /')
+
+echo "== 5. model outage stops the run, --resume finishes it"; mode '{"reset": true, "planner_down": true}'
+fresh resume; run 2 --repo "$T/resume" --headless
+mode '{"reset": true}'; run 0 --repo "$T/resume" --headless --resume
+mode '{"reset": true}'

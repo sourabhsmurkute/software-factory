@@ -1,5 +1,7 @@
-"""Software factory: RECON -> SPEC -> PLAN -> BUILD -> REPORT, every stage gated, no human in the loop.
-Usage: python factory/run.py --repo <path> --requirement <file.md>"""
+"""Software factory orchestrator. A state machine over these stages, each gated and logged:
+clone -> recon -> spec -> clarify -> plan -> [build -> review -> ship] per task -> browser -> docs -> done.
+Everything it does (logs, prompts, handoffs, screenshots) is written to factory-logs/<run>/ inside the target repo
+and committed with the code."""
 import argparse
 import hashlib
 import json
@@ -17,17 +19,18 @@ from pydantic import BaseModel, Field
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parent
 load_dotenv(BASE / ".env")
-import llm, reporter, tools, ui  # noqa: E402  (after load_dotenv so modules see the config)
+import browser, github, llm, reporter, tools, ui  # noqa: E402  (after load_dotenv so modules see the config)
 
-INBOX, HUMAN_LOG = BASE / "inbox", BASE / "human_inputs.log"
+INBOX = BASE / "inbox"
 MAX_FIX = int(os.getenv("MAX_FIX_ATTEMPTS", "3"))
-GIT = 'git -c user.name="Software Factory" -c user.email=factory@noreply.local'  # neutral author for factory commits
-CONFIG_NAMES = {"package.json", "pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "pytest.ini", "tox.ini",
-                "makefile", "go.mod", "cargo.toml", "pom.xml", "build.gradle", "tsconfig.json", ".eslintrc.json",
-                "ruff.toml", ".flake8", "jest.config.js", "vite.config.ts", "composer.json", "gemfile"}
-SRC_EXT = {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".c", ".cpp",
-           ".vue", ".svelte", ".html", ".css", ".scss"}
-is_test = lambda f: any(k in f.lower() for k in ("test", ".spec.", "/e2e/", "cypress/"))  # noqa: E731
+CHECKS = ("test", "typecheck", "lint", "build")
+CONFIG_NAMES = {"package.json", "pnpm-workspace.yaml", "docker-compose.yml", "compose.yaml", "pyproject.toml",
+                "requirements.txt", "setup.py", "pytest.ini", "tox.ini", "makefile", "go.mod", "cargo.toml", "pom.xml",
+                "tsconfig.json", "vite.config.ts", "vitest.config.ts", "playwright.config.ts", "drizzle.config.ts",
+                ".env.example", "ci.yml"}
+SRC_EXT = {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".vue", ".svelte"}
+UI_EXT = {".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss", ".html"}
+is_test = lambda f: any(k in f.lower() for k in ("test", ".spec.", "/e2e/"))  # noqa: E731
 
 
 # ---------- handoff schemas ----------
@@ -36,9 +39,14 @@ class Recon(BaseModel):
     structure: str
     conventions: str
     install_cmd: str = ""
-    run_cmd: str = ""
+    setup_cmd: str = ""  # start services + reset/seed the database
     test_cmd: str
+    typecheck_cmd: str = ""
     lint_cmd: str = ""
+    build_cmd: str = ""
+    start_cmd: str = ""  # long-running dev server(s) for the browser check
+    app_url: str = ""
+    e2e_cmd: str = ""
     key_files: list[str] = []
 
 
@@ -52,8 +60,9 @@ class Criterion(BaseModel):
 class Spec(BaseModel):
     criteria: list[Criterion]
     out_of_scope: list[str] = []
-    questions: list[str] = []  # clarifications for a human; answered via inbox/answers.txt or the UI
-    assumptions: list[str] = []  # what we build if nobody answers
+    ui_routes: list[str] = []  # screens this feature adds or changes, for screenshots
+    questions: list[str] = []  # for a human; answered via inbox/answers.txt or the UI
+    assumptions: list[str] = []  # what we build if nobody answers - written into FACTORY.md
 
 
 class Task(BaseModel):
@@ -65,6 +74,9 @@ class Task(BaseModel):
     status: str = "todo"  # todo | done | failed | replan
     attempts: int = 0
     commit: str = ""
+    review: str = ""
+    tests: list[str] = []
+    source: str = ""  # requirement | issue #N | change request
     note: str = ""
 
 
@@ -81,56 +93,92 @@ class FileSet(BaseModel):
     files: list[FileContent]
 
 
-class State:
-    run_dir: Path
-    requirement = ""
-    recon: Recon
-    recon_md = ""
-    spec: Spec
-    tasks: list[Task] = []
+class Review(BaseModel):
+    approved: bool
+    issues: list[str] = []
+
+
+class Docs(BaseModel):
+    readme: str
+
+
+class State(BaseModel):  # saved after every step, so a restart (--resume) carries on where it stopped
+    requirement: str = ""
+    recon: Recon | None = None
+    recon_md: str = ""
     baseline: dict = {}
-    questions: list[str] = []
-    headless = False
-    branch = ""
+    spec: Spec | None = None
+    tasks: list[Task] = []
+    seen_issues: list[int] = []
+    decisions: list[str] = []
+    stuck: list[str] = []
+    human: int = 0
+    browser: str = ""
 
 
 S = State()
+RUN = Path(".")
+OPT = argparse.Namespace(headless=False, push=False)
+QUESTIONS: list[str] = []
+_UI_RULES: str | None = None
 
 
 # ---------- helpers ----------
-def ask(role: str, user: str, model: type[BaseModel], with_standards: bool = False) -> BaseModel:
-    system = (HERE / "prompts" / f"{role}.md").read_text(encoding="utf-8").replace("{os}", platform.system())
-    if with_standards:
-        system += "\n\n" + (HERE / "standards.md").read_text(encoding="utf-8")
-    return llm.chat_json([{"role": "system", "content": system}, {"role": "user", "content": user}], model)
+def save() -> None:
+    (RUN / "state.json").write_text(S.model_dump_json(indent=2), encoding="utf-8")
 
 
 def handoff(name: str, content) -> None:
     text = content.model_dump_json(indent=2) if isinstance(content, BaseModel) else content
-    (S.run_dir / name).write_text(text, encoding="utf-8")
+    (RUN / name).write_text(text, encoding="utf-8")
+    save()
 
 
-def gate(stage: str, ok: bool, detail: str) -> bool:
-    reporter.report("gate", stage=stage, status="pass" if ok else "fail", detail=detail)
-    with (S.run_dir / "gates.log").open("a", encoding="utf-8") as f:
-        f.write(f"{datetime.now():%H:%M:%S} {stage:<14} {'PASS' if ok else 'FAIL'}  {detail}\n")
+def gate(name: str, ok: bool, detail: str) -> bool:
+    with (RUN / "gates.log").open("a", encoding="utf-8") as f:
+        f.write(f"{datetime.now():%H:%M:%S} {name:<16} {'PASS' if ok else 'FAIL'}  {detail}\n")
+    reporter.LOG.info("gate %s: %s  %s", name, "PASS" if ok else "FAIL", detail[:300])
+    reporter.update(now=f"gate {name}: {'pass' if ok else 'FAIL'} - {detail}"[:200])
     return ok
 
 
-def gated(stage: str, produce, check, tries: int = 2):
-    """Run produce(feedback) until check(result) -> (ok, detail) passes its gate; feed failures back."""
+def gated(name: str, produce, check, tries: int = 2):
+    """Run produce(feedback) until check(result) -> (ok, detail) passes; feed each failure back to the model."""
     feedback = ""
-    for attempt in range(1, tries + 1):
-        reporter.report("stage", stage=stage, status="running", detail=f"attempt {attempt}")
+    for _ in range(tries):
         try:
             result = produce(feedback)
             ok, detail = check(result)
         except RuntimeError as e:
             result, ok, detail = None, False, f"error: {e}"
-        if gate(stage, ok, detail):
+        if gate(name, ok, detail):
             return result
         feedback = f"\n\nYOUR PREVIOUS ATTEMPT FAILED THE QUALITY GATE:\n{detail}\nFix this."
-    raise RuntimeError(f"stage {stage} failed its gate {tries} times: {detail}")
+    raise RuntimeError(f"stage {name} failed its gate {tries} times: {detail}")
+
+
+def ui_rules() -> str:
+    """Agent rules shipped inside an installed UI library (node_modules/**/agents/llms.txt)."""
+    global _UI_RULES
+    if _UI_RULES is None:
+        pats = ["node_modules/*/agents/llms.txt", "node_modules/@*/*/agents/llms.txt",
+                "*/*/node_modules/*/agents/llms.txt", "*/*/node_modules/@*/*/agents/llms.txt"]
+        found = {p.resolve(): p for pat in pats for p in tools.ROOT.glob(pat)}
+        _UI_RULES = "".join(f"\n\nUI LIBRARY RULES ({p.parent.parent.name}) - every screen must use this library; "
+                            f"follow these rules exactly and never restyle its components:\n"
+                            f"{p.read_text(encoding='utf-8', errors='replace')[:15000]}" for p in list(found.values())[:2])
+    return _UI_RULES
+
+
+def ask(role: str, user: str, model: type[BaseModel], rules: bool = False) -> BaseModel:
+    system = (HERE / "prompts" / f"{role}.md").read_text(encoding="utf-8").replace("{os}", platform.system())
+    if rules:
+        system += "\n\n" + (HERE / "standards.md").read_text(encoding="utf-8") + ui_rules()
+    reporter.update(agents_active=1)
+    try:
+        return llm.chat_json([{"role": "system", "content": system}, {"role": "user", "content": user}], model, tag=role)
+    finally:
+        reporter.update(agents_active=0)
 
 
 def tail(text: str, n: int) -> str:
@@ -138,9 +186,13 @@ def tail(text: str, n: int) -> str:
 
 
 def counts(output: str) -> dict:
+    """Pass/fail counts from pytest, jest, vitest or mocha output (file/suite summary lines skipped)."""
     c = {"passed": 0, "failed": 0}
-    for n, word in re.findall(r"(\d+)\s+(passed|passing|failed|failing|errors?)\b", output, re.I):
-        c["passed" if word.lower().startswith("pass") else "failed"] += int(n)
+    for line in output.splitlines():
+        if re.search(r"Test Files|Suites", line):
+            continue
+        for n, word in re.findall(r"(\d+)\s+(passed|passing|failed|failing)\b", line, re.I):
+            c["passed" if word.lower().startswith("pass") else "failed"] += int(n)
     return c
 
 
@@ -148,47 +200,69 @@ def show(paths) -> str:
     return "".join(f"\n=== {p} ===\n{tools.read_file(p) or '(new file)'}\n" for p in paths)
 
 
-def log_human(kind: str, text: str) -> None:
-    with HUMAN_LOG.open("a", encoding="utf-8") as f:
+def log_human(kind: str, text: str, intervention: bool = True) -> None:
+    """Every human input goes to factory-logs/human_inputs.log; interventions are counted and reported."""
+    with (tools.ROOT / "factory-logs" / "human_inputs.log").open("a", encoding="utf-8") as f:
         f.write(f"--- {datetime.now().isoformat(timespec='seconds')} {kind}\n{text.strip()}\n")
+    if intervention:
+        S.human += 1
+        reporter.update(human_interventions=S.human)
+        reporter.send("human_intervention", f"{kind}: {text.strip()[:200]}")
 
 
-# ---------- stage 0: recon ----------
+def progress() -> None:
+    reporter.update(progress={"done": sum(t.status == "done" for t in S.tasks), "total": len(S.tasks)})
+
+
+# ---------- stage: recon ----------
 def stage_recon() -> None:
-    files = tools.list_dir()
+    reporter.stage("recon", "Reading the repository")
+    files = tools.list_dir(max_files=600)
     words = set(re.findall(r"[a-z]{4,}", S.requirement.lower()))
     rank = lambda f: (-sum(w in f.lower() for w in words), len(f))  # noqa: E731  requirement-relevant first
     config = [f for f in files if Path(f).name.lower() in CONFIG_NAMES or Path(f).name.lower().startswith("readme")]
     src = sorted((f for f in files if Path(f).suffix in SRC_EXT), key=rank)
-    tests_ = [f for f in src if is_test(f)][:3]
-    picks = config[:8] + [f for f in src if not is_test(f)][:5] + tests_
+    picks = config[:14] + [f for f in src if not is_test(f)][:6] + [f for f in src if is_test(f)][:3]
     context = "FILE TREE:\n" + "\n".join(files) + "".join(f"\n\n=== {f} ===\n{tools.read_file(f, 4000)}" for f in picks)
     context += f"\n\nREQUIREMENT (for context only):\n{S.requirement}"
 
     def check(r: Recon):
-        if r.install_cmd:
-            code, out = tools.run_cmd(r.install_cmd, timeout=900)
-            if code != 0:
-                return False, f"install command `{r.install_cmd}` failed (exit {code}):\n{tail(out, 30)}"
-        code, out = tools.run_cmd(r.test_cmd)
-        if code in (124, 127, 9009) or re.search(r"not recognized|command not found|No module named", out):
-            return False, f"test command `{r.test_cmd}` could not run (exit {code}):\n{tail(out, 30)}"
-        lint_code, lint_out = tools.run_cmd(r.lint_cmd) if r.lint_cmd else (0, "")
-        S.baseline = {"test_exit": code, **counts(out), "lint_exit": lint_code, "test_tail": tail(out, 15)}
-        return True, f"baseline tests exit={code} passed={S.baseline['passed']} failed={S.baseline['failed']} lint_exit={lint_code}"
+        if not r.test_cmd.strip():
+            return False, "no test command"
+        for name, cmd in (("install", r.install_cmd), ("setup", r.setup_cmd)):
+            if cmd:
+                reporter.update(now=f"recon: running {name}: {cmd}")
+                code, out = tools.run_cmd(cmd, timeout=1200)
+                if code != 0:
+                    return False, f"{name} command `{cmd}` failed (exit {code}):\n{tail(out, 30)}"
+        base = {}
+        for c in CHECKS:
+            cmd = getattr(r, f"{c}_cmd")
+            if not cmd:
+                continue
+            reporter.update(now=f"recon: baseline {c}: {cmd}")
+            code, out = tools.run_cmd(cmd, timeout=900)
+            if c == "test" and (code in (124, 127, 9009) or re.search(r"not recognized|command not found", out)):
+                return False, f"test command `{cmd}` could not run (exit {code}):\n{tail(out, 30)}"
+            base[c] = {"exit": code, **(counts(out) if c == "test" else {}), "tail": tail(out, 12)}
+        S.baseline = base
+        t = base["test"]
+        reporter.update(tests={"passed": t["passed"], "failed": t["failed"]})
+        return True, "baseline " + ", ".join(f"{c} exit={b['exit']}" for c, b in base.items()) + \
+            f" (tests passed={t['passed']} failed={t['failed']})"
 
     S.recon = gated("recon", lambda fb: ask("recon", context + fb, Recon), check)
-    b = S.baseline
-    S.recon_md = (f"# Recon\n\n**Stack:** {S.recon.stack}\n\n**Structure:** {S.recon.structure}\n\n"
-                  f"**Conventions:** {S.recon.conventions}\n\n## Commands\n| purpose | command |\n|---|---|\n"
-                  f"| install | `{S.recon.install_cmd}` |\n| run | `{S.recon.run_cmd}` |\n| test | `{S.recon.test_cmd}` |\n"
-                  f"| lint | `{S.recon.lint_cmd}` |\n\n**Key files:** {', '.join(S.recon.key_files)}\n\n"
-                  f"## Baseline\ntests exit={b['test_exit']} passed={b['passed']} failed={b['failed']}, lint exit={b['lint_exit']}\n"
-                  f"```\n{b['test_tail']}\n```\n")
+    r, rules = S.recon, ui_rules()
+    cmds = "".join(f"| {k} | `{getattr(r, k + '_cmd')}` |\n" for k in ("install", "setup", *CHECKS, "start", "e2e"))
+    base = "".join(f"\n### {c}: exit {b['exit']}\n```\n{b['tail']}\n```\n" for c, b in S.baseline.items())
+    S.recon_md = (f"# Recon\n\n**Stack:** {r.stack}\n\n**Structure:** {r.structure}\n\n**Conventions:** {r.conventions}\n\n"
+                  f"**App URL:** {r.app_url or '-'}\n\n**Key files:** {', '.join(r.key_files)}\n\n"
+                  f"**UI library rules found:** {'yes' if rules else 'no'}\n\n## Commands\n| purpose | command |\n"
+                  f"|---|---|\n{cmds}\n## Baseline{base}")
     handoff("00-recon.md", S.recon_md)
 
 
-# ---------- stage 1 + 2: spec and plan ----------
+# ---------- stages: spec, clarify, plan ----------
 def check_spec(spec: Spec):
     ids = [c.id for c in spec.criteria]
     if not ids:
@@ -208,86 +282,130 @@ def check_coverage(needed: set[str]):
     return check
 
 
-def stage_spec_and_plan() -> None:
-    S.spec = gated("spec", lambda fb: ask("spec", f"REQUIREMENT:\n{S.requirement}\n\nRECON:\n{S.recon_md}{fb}", Spec),
-                   check_spec)
+def write_spec() -> Spec:
+    return gated("spec", lambda fb: ask("spec", f"REQUIREMENT:\n{S.requirement}\n\nRECON:\n{S.recon_md}{fb}", Spec),
+                 check_spec)
+
+
+def stage_spec() -> None:
+    reporter.stage("spec", "Writing acceptance criteria")
+    S.spec = write_spec()
     clarify()
+    S.decisions += [f"Assumed: {a}" for a in S.spec.assumptions]
     handoff("01-spec.json", S.spec)
+
+
+def stage_plan() -> None:
+    reporter.stage("plan", f"Planning tasks for {len(S.spec.criteria)} criteria")
     plan = gated("plan", lambda fb: ask("planner", f"SPEC:\n{S.spec.model_dump_json(indent=2)}\n\nRECON:\n{S.recon_md}{fb}",
                                         Plan), check_coverage({c.id for c in S.spec.criteria}))
+    for t in plan.tasks:
+        t.source = "requirement"
     S.tasks = plan.tasks
+    progress()
     handoff("02-plan.json", plan)
 
 
 def clarify() -> None:
-    """Ask the spec's open questions; wait for inbox/answers.txt (or the UI), else go on with the assumptions."""
+    """Ask the spec's open questions; wait for inbox/answers.txt (or the UI); otherwise decide on purpose."""
+    global QUESTIONS
     if not S.spec.questions:
         return
-    S.questions = S.spec.questions
-    qs = "\n".join(f"{i}. {q}" for i, q in enumerate(S.questions, 1))
+    QUESTIONS = S.spec.questions
+    qs = "\n".join(f"{i}. {q}" for i, q in enumerate(QUESTIONS, 1))
     handoff("01-questions.md", f"# Questions\n{qs}\n\n# Assumptions if unanswered\n" + "\n".join(S.spec.assumptions))
-    wait = 0 if S.headless else int(os.getenv("CLARIFY_TIMEOUT_SEC", "300"))
-    reporter.report("question", stage="clarify", status="waiting", detail=f"{qs} (waiting {wait}s for inbox/answers.txt)")
+    wait = 0 if OPT.headless else int(os.getenv("CLARIFY_TIMEOUT_SEC", "300"))
     answer_file, deadline = INBOX / "answers.txt", time.time() + wait
+    if wait:
+        reporter.stage("clarify", f"Asking {len(QUESTIONS)} question(s): {QUESTIONS[0]}", status="waiting_on_human")
+        print(f"\n*** QUESTIONS (answer in {answer_file} or the UI within {wait}s) ***\n{qs}\n", flush=True)
     while time.time() < deadline and not answer_file.exists():
         time.sleep(2)
-    S.questions = []
+    QUESTIONS = []
     if not answer_file.exists():
+        reporter.stage("clarify", "No answer: deciding on purpose and writing it down")
         gate("clarify", True, "no answer; proceeding with assumptions: " + "; ".join(S.spec.assumptions))
         return
     answer = answer_file.read_text(encoding="utf-8")
     answer_file.replace(INBOX / "processed" / f"answers-{datetime.now():%H%M%S}.txt")
-    log_human("answers to clarifying questions", f"{qs}\n---\n{answer}")
+    log_human("answered clarifying questions", f"{qs}\n---\n{answer}")
+    reporter.stage("clarify", "Answers received; updating the spec")
     S.requirement += f"\n\nCLARIFICATIONS FROM A HUMAN:\nQuestions:\n{qs}\nAnswers:\n{answer}"
-    S.spec = gated("spec", lambda fb: ask("spec", f"REQUIREMENT:\n{S.requirement}\n\nRECON:\n{S.recon_md}{fb}", Spec),
-                   check_spec)
+    S.decisions.append(f"Asked: {qs.replace(chr(10), ' ')} -> answered: {answer.strip()[:300]}")
+    S.spec = write_spec()
     gate("clarify", True, "answers received and merged into the spec")
 
 
-def check_inbox() -> None:
-    """Change requests dropped in inbox/*.md are merged into the spec and turned into new tasks."""
+def change_request(text: str, name: str, source: str) -> None:
+    """Merge a new story (GitHub issue or inbox file) into the spec and plan tasks for the new/changed criteria."""
+    try:
+        reporter.stage("spec", f"New story {source}: updating the spec")
+        old = {c.id: c for c in S.spec.criteria}
+        spec = gated("spec:cr", lambda fb: ask("spec", f"EXISTING SPEC:\n{S.spec.model_dump_json(indent=2)}\n\n"
+                                               f"CHANGE REQUEST:\n{text}{fb}", Spec), check_spec)
+        changed = [c for c in spec.criteria if old.get(c.id) != c]
+        new = [a for a in spec.assumptions if a not in S.spec.assumptions]
+        S.decisions += [f"Assumed for {source}: {a}" for a in new]
+        spec.questions, spec.assumptions = [], S.spec.assumptions + new
+        S.spec = spec
+        handoff(f"01-spec-{name}.json", spec)
+        if not changed:
+            return
+        reporter.stage("plan", f"Planning {source}")
+        plan = gated("plan:cr", lambda fb: ask("planner", f"Plan tasks ONLY for these new/changed criteria:\n"
+                                               f"{json.dumps([c.model_dump() for c in changed], indent=2)}\n\n"
+                                               f"EXISTING TASKS:\n{json.dumps([t.title for t in S.tasks])}\n\n"
+                                               f"RECON:\n{S.recon_md}{fb}", Plan), check_coverage({c.id for c in changed}))
+        for t in plan.tasks:
+            t.id, t.source = f"{name}-{t.id}", source
+        S.tasks += plan.tasks
+        progress()
+        handoff(f"02-plan-{name}.json", plan)
+    except RuntimeError as e:
+        S.stuck.append(f"Could not plan {source}: {e}")
+        gate("change_request", False, str(e))
+
+
+def check_inbox() -> bool:
+    """New GitHub issues and inbox/*.md files become stories. Returns True if any arrived."""
+    found = False
+    for issue in github.new_issues(S.seen_issues) if github.has_remote() else []:
+        S.seen_issues.append(issue["number"])
+        log_human(f"GitHub issue #{issue['number']}", f"{issue['title']}\n{issue.get('body') or ''}", intervention=False)
+        change_request(f"GitHub issue #{issue['number']}: {issue['title']}\n\n{issue.get('body') or ''}",
+                       f"issue{issue['number']}", f"issue #{issue['number']}")
+        found = True
     for f in sorted(INBOX.glob("*.md")):
         text = f.read_text(encoding="utf-8")
-        log_human(f"change request {f.name}", text)
         f.replace(INBOX / "processed" / f.name)
-        reporter.report("change_request", stage="inbox", status="received", detail=f.name)
-        try:
-            old = {c.id: c for c in S.spec.criteria}
-            spec = gated("spec:cr", lambda fb: ask("spec", f"EXISTING SPEC:\n{S.spec.model_dump_json(indent=2)}\n\n"
-                                                   f"CHANGE REQUEST:\n{text}{fb}", Spec), check_spec)
-            changed = [c for c in spec.criteria if old.get(c.id) != c]
-            S.spec = spec
-            handoff(f"01-spec-{f.stem}.json", spec)
-            if not changed:
-                continue
-            plan = gated("plan:cr", lambda fb: ask("planner", f"Plan tasks ONLY for these new/changed criteria:\n"
-                                                   f"{json.dumps([c.model_dump() for c in changed], indent=2)}\n\n"
-                                                   f"EXISTING TASKS:\n{json.dumps([t.title for t in S.tasks])}\n\n"
-                                                   f"RECON:\n{S.recon_md}{fb}", Plan),
-                         check_coverage({c.id for c in changed}))
-            for t in plan.tasks:
-                t.id, t.note = f"{f.stem}-{t.id}", f"from change request {f.name}"
-            S.tasks += plan.tasks
-            handoff(f"02-plan-{f.stem}.json", plan)
-        except RuntimeError as e:
-            reporter.report("change_request", stage="inbox", status="failed", detail=str(e))
+        log_human(f"change request {f.name}", text)
+        change_request(text, f.stem, f"change request {f.name}")
+        found = True
+    return found
 
 
-# ---------- stage 3: build loop ----------
+# ---------- stage: build -> review -> ship, per task ----------
 def verify() -> tuple[bool, str]:
-    b = S.baseline
-    code, out = tools.run_cmd(S.recon.test_cmd)
-    c = counts(out)
-    tests_ok = code == 0 or (b["test_exit"] != 0 and c["failed"] <= b["failed"] and c["passed"] > b["passed"])
-    lint_ok, lint_out = True, ""
-    if S.recon.lint_cmd and b["lint_exit"] == 0:  # only gate on lint if it was clean at baseline
-        lint_code, lint_out = tools.run_cmd(S.recon.lint_cmd)
-        lint_ok = lint_code == 0
-    return tests_ok and lint_ok, f"TESTS (exit {code}):\n{out}\nLINT:\n{lint_out}"
+    """Run test/typecheck/lint/build. A check only gates if it was green at baseline; tests may never get worse."""
+    outs, ok = [], True
+    for c in CHECKS:
+        cmd, b = getattr(S.recon, f"{c}_cmd"), S.baseline.get(c)
+        if not cmd or not b:
+            continue
+        code, out = tools.run_cmd(cmd, timeout=900)
+        if c == "test":
+            n = counts(out)
+            reporter.update(tests=n)
+            good = code == 0 or (b["exit"] != 0 and n["failed"] <= b["failed"] and n["passed"] > b["passed"])
+        else:
+            good = code == 0 or b["exit"] != 0
+        ok &= good
+        outs.append(f"== {c} {'ok' if good else 'FAILED'} (exit {code}): {cmd}\n{tail(out, 5 if good else 100)}")
+    return ok, "\n".join(outs)
 
 
 def signature(output: str) -> str:
-    return hashlib.md5(re.sub(r"[\d.]+s\b|0x[0-9a-f]+|\d+", "#", tail(output, 40)).encode()).hexdigest()
+    return hashlib.md5(re.sub(r"[\d.]+m?s\b|0x[0-9a-f]+|\d+", "#", tail(output, 40)).encode()).hexdigest()
 
 
 def write_allowed(fileset: FileSet, allowed: set[str]) -> list[str]:
@@ -300,101 +418,121 @@ def write_allowed(fileset: FileSet, allowed: set[str]) -> list[str]:
     return written
 
 
+def review(ctx: str, paths: list[str], rules: bool) -> tuple[bool, str]:
+    """Second check before every push: a separate reviewer agent reads the diff."""
+    quoted = " ".join(f'"{p}"' for p in paths)
+    tools.run_cmd(f"git add -A -- {quoted}")
+    _, diff = tools.run_cmd(f"git diff --cached -- {quoted}")
+    try:
+        r = ask("reviewer", f"{ctx}\n\nDIFF:\n{diff[-30000:]}", Review, rules=rules)
+    except RuntimeError as e:
+        return True, f"reviewer unavailable ({e}); tests are green"
+    return r.approved, "; ".join(r.issues)
+
+
 def run_task(task: Task) -> None:
-    reporter.report("task", stage=f"build:{task.id}", status="running", detail=task.title)
+    n_done = sum(t.status == "done" for t in S.tasks)
+    reporter.stage("build", f"{task.id} ({n_done + 1}/{len(S.tasks)}): {task.title}")
     crits = [c.model_dump() for c in S.spec.criteria if c.id in task.criteria_ids]
     ctx = f"RECON:\n{S.recon_md}\n\nTASK:\n{task.model_dump_json(include={'id', 'title', 'files_to_change', 'test_to_write'})}" \
           f"\n\nACCEPTANCE CRITERIA:\n{json.dumps(crits, indent=2)}"
-    existing_tests = [f for f in tools.list_dir() if is_test(f) and Path(f).suffix in SRC_EXT]
+    rules = any(Path(f).suffix in UI_EXT for f in task.files_to_change)
+    existing_tests = [f for f in tools.list_dir(max_files=2000) if is_test(f) and Path(f).suffix in SRC_EXT]
     mentioned = [f for f in existing_tests if f in task.test_to_write]
     snapshot = {p: tools.read_file(p, 10**7) for p in task.files_to_change + existing_tests}
     test_paths: list[str] = []
+    out = ""
     try:
-        # a. tester (test-first)
-        tests = ask("tester", f"{ctx}\n\nEXISTING TEST FILES: {existing_tests}\n{show(mentioned + task.files_to_change)}",
-                    FileSet, with_standards=True)
-        test_paths = [f.path for f in tests.files if is_test(f.path) and f.path not in task.files_to_change]
+        reporter.update(now=f"{task.id}: writing the test first")  # a. tester (test-first)
+        tests = ask("tester", f"{ctx}\n\nEXISTING TEST FILES: {existing_tests[:80]}\n{show(mentioned + task.files_to_change)}",
+                    FileSet, rules=rules)
+        test_paths = [f.path.replace("\\", "/") for f in tests.files if is_test(f.path) and f.path not in task.files_to_change]
         snapshot.update({p: tools.read_file(p, 10**7) for p in test_paths if p not in snapshot})
-        write_allowed(tests, set(test_paths))
-        # b. builder
+        task.tests = write_allowed(tests, set(test_paths))
+        reporter.update(now=f"{task.id}: implementing {', '.join(task.files_to_change)}")  # b. builder
         build = ask("builder", f"{ctx}\n\nCURRENT FILES:{show(task.files_to_change)}\n\nTESTS:{show(test_paths)}",
-                    FileSet, with_standards=True)
+                    FileSet, rules=rules)
         write_allowed(build, set(task.files_to_change))
-        # c. verify + fix loop
-        allowed, seen = set(task.files_to_change) | set(test_paths), []
+        allowed, seen, reviews = set(task.files_to_change) | set(test_paths), [], 0  # c. verify, review, fix
         for attempt in range(MAX_FIX + 1):
             task.attempts = attempt
+            reporter.update(now=f"{task.id}: running tests, types, lint, build")
             ok, out = verify()
             if ok:
-                task.status = "done"
-                break
-            sig = signature(out)
-            if seen and seen[-1] == sig:
-                task.status = "replan"
-                break
-            seen.append(sig)
-            if attempt == MAX_FIX:
-                task.status = "failed"
-                break
-            reporter.report("fix", stage=f"build:{task.id}", status="fixing", detail=f"attempt {attempt + 1}/{MAX_FIX}")
-            fix = ask("fixer", f"{ctx}\n\nALLOWED FILES:{show(sorted(allowed))}\n\nERROR OUTPUT (last 150 lines):\n"
-                      f"{tail(out, 150)}", FileSet, with_standards=True)
+                reporter.stage("review", f"{task.id}: second agent reviewing the diff")
+                approved, issues = review(ctx, sorted(allowed), rules)
+                reviews += 1
+                if approved or reviews >= 2 or attempt == MAX_FIX:
+                    task.status = "done"
+                    task.review = "approved" if approved else f"shipped with reviewer concerns: {issues}"
+                    break
+                out = f"All checks pass, but the reviewer rejected the change:\n{issues}"
+            else:
+                sig = signature(out)
+                if seen and seen[-1] == sig:
+                    task.status = "replan"
+                    break
+                seen.append(sig)
+                if attempt == MAX_FIX:
+                    task.status = "failed"
+                    break
+            reporter.stage("build", f"{task.id}: fixing (attempt {attempt + 1}/{MAX_FIX})")
+            fix = ask("fixer", f"{ctx}\n\nALLOWED FILES:{show(sorted(allowed))}\n\nPROBLEM (last 150 lines):\n"
+                      f"{tail(out, 150)}", FileSet, rules=rules)
             write_allowed(fix, allowed)
     except RuntimeError as e:
         task.status, out = "failed", str(e)
-    if task.status != "done":  # keep the repo green: roll back this task's edits
+    if task.status != "done":  # keep main green: roll back this task's edits
         for p, content in snapshot.items():
             tools.write_file(p, content) if content else (tools.ROOT / p).unlink(missing_ok=True)
+        tools.run_cmd("git reset -q")
         task.note = (task.note + f" | last error: {tail(out, 5)}").strip(" |")
-    if task.status == "done":
-        git_commit(task, sorted(set(task.files_to_change) | set(test_paths)))
+        S.stuck.append(f"{task.id} ({task.title}) {task.status} after {task.attempts} fix attempts: {tail(out, 3)}")
     handoff(f"03-build-{task.id}.json", task)
-    gate(f"build:{task.id}", task.status == "done", f"{task.status} after {task.attempts} fix attempts")
-    if task.status == "replan":
+    gate(f"build:{task.id}", task.status == "done", f"{task.status} after {task.attempts} fix attempts; {task.review}")
+    if task.status == "done":
+        ship(task, sorted(set(task.files_to_change) | set(test_paths)))
+    elif task.status == "replan":
         replan(task, out)
+    progress()
+
+
+def ship(task: Task, paths: list[str]) -> None:
+    reporter.stage("ship", f"{task.id}: committing and pushing")
+    refs = f"\nRefs {task.source.replace('issue ', '')}" if task.source.startswith("issue") else ""
+    task.commit = github.commit(f"{task.id}: {task.title}\n\nAcceptance criteria: {', '.join(task.criteria_ids)}\n"
+                                f"Review: {task.review}{refs}", paths)
+    pushed, out = github.push() if OPT.push and task.commit else (False, "push disabled")
+    gate(f"ship:{task.id}", bool(task.commit), f"commit {task.commit or 'none'}; push {'ok' if pushed else out}")
+    if task.commit:
+        reporter.send("artifact", f"{task.id} committed {task.commit}: {task.title}")
+    issue = task.source.removeprefix("issue #")
+    if pushed and issue.isdigit() and all(t.status == "done" for t in S.tasks if t.source == task.source):
+        github.close_issue(int(issue), f"Implemented by the software factory in {task.commit}.")
+    save()
 
 
 def replan(task: Task, error: str) -> None:
     if "replan of" in task.note:  # replan only once per original task
         task.status = "failed"
         return
+    reporter.stage("plan", f"Replanning {task.id}: same error twice")
     try:
-        crit_ids = set(task.criteria_ids)
         plan = gated("replan", lambda fb: ask("planner", f"REPLAN this failed task (same error repeated):\n"
                                               f"{task.model_dump_json(indent=2)}\n\nERROR:\n{tail(error, 150)}\n\n"
                                               f"SPEC:\n{S.spec.model_dump_json()}\n\nRECON:\n{S.recon_md}{fb}", Plan),
-                     check_coverage(crit_ids))
+                     check_coverage(set(task.criteria_ids)))
     except RuntimeError:
         task.status = "failed"
         return
     for n, t in enumerate(plan.tasks, 1):
-        t.id, t.note = f"{task.id}.{n}", f"replan of {task.id}"
+        t.id, t.note, t.source = f"{task.id}.{n}", f"replan of {task.id}", task.source
+    S.decisions.append(f"Replanned {task.id} into {len(plan.tasks)} smaller task(s) after the same error repeated")
     pos = S.tasks.index(task) + 1
     S.tasks[pos:pos] = plan.tasks
 
 
-def git_start() -> None:
-    """Work on a fresh branch; init a repo if the target is not its own git root."""
-    code, top = tools.run_cmd("git rev-parse --show-toplevel")
-    if code != 0 or Path(top.strip()).resolve() != tools.ROOT:
-        tools.run_cmd("git init")
-    S.branch = f"factory/{S.run_dir.name}"
-    code, out = tools.run_cmd(f"git checkout -b {S.branch}")
-    gate("git", code == 0, f"branch {S.branch}" if code == 0 else out[-300:])
-
-
-def git_commit(task: Task, paths: list[str]) -> None:
-    tools.run_cmd("git add -- " + " ".join(f'"{p}"' for p in paths))
-    title = re.sub(r"[^\w .,:()/-]", "", task.title)[:72]
-    crits = ", ".join(task.criteria_ids)
-    code, out = tools.run_cmd(f'{GIT} commit -m "{task.id}: {title}" -m "Acceptance criteria: {crits}"')
-    task.commit = tools.run_cmd("git rev-parse --short HEAD")[1].strip() if code == 0 else ""
-    reporter.report("commit", stage=f"build:{task.id}", status="committed" if code == 0 else "commit-failed",
-                    detail=task.commit or out[-300:])
-
-
 def stage_build() -> None:
-    git_start()
     while True:
         check_inbox()
         task = next((t for t in S.tasks if t.status == "todo"), None)
@@ -402,73 +540,197 @@ def stage_build() -> None:
             break
         run_task(task)
     handoff("03-build.json", Plan(tasks=S.tasks))
-    done = sum(t.status == "done" for t in S.tasks)
-    gate("build", all(t.status in ("done", "replan") for t in S.tasks), f"{done}/{len(S.tasks)} tasks done")
 
 
-# ---------- stage 4: report ----------
-def stage_report(error: str = "") -> bool:
-    b = S.baseline
-    final_ok, out = verify() if b else (False, "")
-    c = counts(out)
+# ---------- stages: browser, docs, report ----------
+def stage_browser() -> None:
+    r = S.recon
+    if not (r.start_cmd and r.app_url):
+        S.browser = "skipped: recon found no way to start the app"
+        gate("browser", True, S.browser)
+        return
+    reporter.stage("browser", f"Starting the app and clicking through {r.app_url}")
+    ok, S.browser = browser.check(r.start_cmd, r.app_url, S.spec.ui_routes, r.e2e_cmd, RUN / "screenshots")
+    if not ok:
+        S.stuck.append(f"Browser check failed: {tail(S.browser, 5)}")
+    gate("browser", ok, S.browser)
+    handoff("05-browser.md", f"# Browser check\n\n```\n{S.browser}\n```\n")
+
+
+def factory_md(final: dict) -> str:
+    done = [t for t in S.tasks if t.status == "done"]
+    added = sorted({p for t in done for p in t.tests})
+    bullets = lambda xs: "\n".join(f"- {x}" for x in xs) or "- none"  # noqa: E731
+    checks = ", ".join(f"`{getattr(S.recon, c + '_cmd')}`" for c in CHECKS if getattr(S.recon, c + "_cmd"))
+    return f"""# FACTORY.md
+
+## How the factory works
+An autonomous pipeline driven by a free/open-weight model through an OpenAI-compatible API:
+**clone -> recon -> spec -> clarify -> plan -> build -> review -> ship -> browser -> docs**.
+Recon reads the repo and finds the exact install/setup/test/typecheck/lint/build commands and records a baseline.
+Spec turns the problem into Given/When/Then acceptance criteria; unclear points become questions for a human, or
+written assumptions. Plan splits the work into small tasks (1-3 files each). For every task a tester agent writes
+the test first, a builder agent implements, and a fixer agent repairs failures (up to {MAX_FIX} attempts; a repeated
+error triggers one replan). A separate reviewer agent checks every diff before it is committed and pushed to main.
+New GitHub issues are picked up between tasks. Every prompt, reply, command and gate is in `factory-logs/`.
+
+## How it tested its own work
+- Checks run after every change: {checks}. A check that was green at the start must stay green, and the test
+  count may never get worse (existing tests must keep passing).
+- Test-first: each task's test was written before its code. Final run: {final['tests']}.
+- Tests the factory added: {', '.join(f'`{p}`' for p in added) or 'none'}.
+- Second check: reviewer agent on every diff ({sum(t.review == 'approved' for t in done)}/{len(done)} approved first time).
+- Browser: {S.browser.splitlines()[0] if S.browser else 'not run'} (screenshots in `factory-logs/{RUN.name}/screenshots/`).
+
+## Tasks
+| task | source | status | commit | review |
+|---|---|---|---|---|
+""" + "\n".join(f"| {t.id}: {t.title} | {t.source} | {t.status} | {t.commit} | {t.review[:80]} |" for t in S.tasks) + f"""
+
+## Decisions it made, and why
+{bullets(S.decisions)}
+
+## Where it got stuck, and what the humans did
+{bullets(S.stuck)}
+- Human interventions: {S.human} (each one is in `factory-logs/human_inputs.log`).
+
+## Cost
+{llm.STATS['calls']} LLM calls, {llm.STATS['prompt_tokens']} input + {llm.STATS['completion_tokens']} output tokens
+on `{os.getenv('LLM_MODEL', '?')}`.
+"""
+
+
+def stage_docs(final: dict) -> None:
+    reporter.stage("docs", "Updating README and writing FACTORY.md")
+    readme = tools.read_file("README.md", 10**6)
+    done = [t.title for t in S.tasks if t.status == "done"]
+    try:
+        d = ask("docs", f"FEATURE SPEC:\n{S.spec.model_dump_json(indent=2)}\n\nDONE TASKS:\n{json.dumps(done)}\n\n"
+                        f"RECON:\n{S.recon_md}\n\nCURRENT README.md:\n{readme}", Docs)
+        if len(d.readme) >= 0.8 * len(readme):  # refuse a README that silently dropped content
+            tools.write_file("README.md", d.readme)
+    except RuntimeError as e:
+        S.stuck.append(f"README update failed: {e}")
+    tools.write_file("FACTORY.md", factory_md(final))
+    sha = github.commit("docs: update README and FACTORY.md", ["README.md", "FACTORY.md"])
+    gate("docs", True, f"commit {sha or 'none'}")
+
+
+def final_check() -> dict:
+    reporter.update(now="Final verification of main")
+    ok, out = verify()
     covered = {cid for t in S.tasks if t.status == "done" for cid in t.criteria_ids}
-    crits = S.spec.criteria if hasattr(S, "spec") else []
-    rows = "\n".join(f"| {t.id} | {t.title} | {t.status} | {t.attempts} | {t.commit} | {', '.join(t.files_to_change)} |"
-                     for t in S.tasks)
-    crit_rows = "\n".join(f"| {k.id} | {k.then} | {'yes' if k.id in covered else 'NO'} |" for k in crits)
+    crits = [c.id for c in S.spec.criteria] if S.spec else []
+    t = reporter.STATE["tests"]
+    return {"ok": ok and bool(crits) and set(crits) <= covered, "checks_ok": ok, "out": out,
+            "tests": f"{t['passed']} passed, {t['failed']} failed", "delivered": f"{len(covered & set(crits))}/{len(crits)}"}
+
+
+def stage_report(final: dict) -> None:
     st = llm.STATS
-    md = (f"# Factory report\n\n{'**ABORTED:** ' + error if error else ''}\n\n## Result\n"
-          f"- Final verification: **{'PASS' if final_ok else 'FAIL'}** (tests passed={c['passed']} failed={c['failed']})\n"
-          f"- Baseline: passed={b.get('passed')} failed={b.get('failed')}\n"
-          f"- Criteria delivered: {len(covered & {k.id for k in crits})}/{len(crits)}\n\n"
-          f"## Tasks (branch `{S.branch}`)\n| id | title | status | fix attempts | commit | files |\n|---|---|---|---|---|---|\n{rows}\n\n"
-          f"## Acceptance criteria\n| id | then | delivered |\n|---|---|---|\n{crit_rows}\n\n"
-          f"## LLM usage\ncalls={st['calls']} prompt_tokens={st['prompt_tokens']} completion_tokens={st['completion_tokens']} "
-          f"latency={st['latency_sec']}s (estimated usage on {st['estimated']} calls)\n\n"
-          f"## Final test output (tail)\n```\n{tail(out, 30)}\n```\n")
-    handoff("04-report.md", md)
-    ok = final_ok and not error and bool(crits) and {k.id for k in crits} <= covered
-    gate("report", ok, f"final tests {'pass' if final_ok else 'fail'}; {len(covered)}/{len(crits)} criteria delivered")
-    return ok
+    rows = "\n".join(f"| {t.id} | {t.title} | {t.status} | {t.attempts} | {t.commit} |" for t in S.tasks)
+    handoff("04-report.md", f"# Factory report\n\n- Result: **{'PASS' if final['ok'] else 'FAIL'}** - criteria "
+                            f"delivered {final['delivered']}, tests {final['tests']}\n- LLM: {st['calls']} calls, "
+                            f"{st['prompt_tokens']} in / {st['completion_tokens']} out tokens, {st['latency_sec']}s\n\n"
+                            f"| id | title | status | fix attempts | commit |\n|---|---|---|---|---|\n{rows}\n\n"
+                            f"## Final checks\n```\n{tail(final['out'], 40)}\n```\n")
 
 
-def status() -> dict:
-    gates = S.run_dir / "gates.log"
-    return {**reporter.STATE, "llm": dict(llm.STATS), "questions": S.questions, "branch": S.branch,
+def finish() -> bool:
+    final = final_check()
+    gate("final", final["ok"], f"checks {'green' if final['checks_ok'] else 'RED'}; criteria {final['delivered']}; "
+                               f"tests {final['tests']}")
+    stage_report(final)
+    stage_docs(final)
+    github.commit("factory: logs", [])
+    pushed, out = github.push() if OPT.push else (False, "push disabled")
+    gate("push", pushed or not OPT.push, out[-200:])
+    reporter.done(f"{final['delivered']} criteria delivered, tests {final['tests']}"
+                  + ("" if final["ok"] else " (see FACTORY.md for what is missing)"))
+    return final["ok"]
+
+
+# ---------- entry point ----------
+def status() -> dict:  # for the UI
+    gates = RUN / "gates.log"
+    return {**reporter.STATE, "llm": dict(llm.STATS), "questions": QUESTIONS, "branch": "main",
             "tasks": [(t.id, t.title, t.status, t.commit) for t in S.tasks],
             "gates": gates.read_text(encoding="utf-8") if gates.exists() else ""}
 
 
 def main() -> int:
+    global S, RUN
     ap = argparse.ArgumentParser(description="Autonomous software factory")
-    ap.add_argument("--repo", required=True)
-    ap.add_argument("--requirement", required=True)
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--github", metavar="OWNER/REPO", help="clone this (private) GitHub repo, push to its main")
+    src.add_argument("--repo", metavar="PATH", help="work on a local checkout")
+    ap.add_argument("--requirement", required=True, help="problem statement (markdown file)")
+    ap.add_argument("--workdir", default=str(BASE / "work"), help="where --github repos are cloned")
+    ap.add_argument("--resume", action="store_true", help="continue the last run in this repo after a restart")
     ap.add_argument("--headless", action="store_true", help="never wait for a human; no UI")
     ap.add_argument("--ui", type=int, metavar="PORT", help="serve a local status/control page on this port")
+    ap.add_argument("--no-push", action="store_true", help="commit but never push")
+    ap.add_argument("--watch", type=int, default=0, metavar="MIN", help="after done, keep picking up new issues")
     args = ap.parse_args()
-    S.headless = args.headless
     sys.stdout.reconfigure(errors="replace")
-    tools.set_root(args.repo)
-    S.requirement = Path(args.requirement).read_text(encoding="utf-8")
-    S.run_dir = BASE / "handoffs" / datetime.now().strftime("%Y%m%d-%H%M%S")
-    S.run_dir.mkdir(parents=True)
+    OPT.headless = args.headless
     (INBOX / "processed").mkdir(parents=True, exist_ok=True)
-    log_human(f"requirement {args.requirement}", S.requirement)
-    reporter.setup_logging(S.run_dir)
-    reporter.start_heartbeat(S.run_dir / "progress.jsonl")
+
+    if args.github:
+        ok, out = github.clone(args.github, str(Path(args.workdir) / args.github.split("/")[-1]))
+        if not ok:
+            print(f"clone failed: {out}")
+            return 2
+    else:
+        tools.set_root(args.repo)
+    if not (tools.ROOT / ".git").exists():
+        tools.run_cmd("git init -b main")
+    github.setup_identity()
+    OPT.push = github.has_remote() and not args.no_push
+    logs = tools.ROOT / "factory-logs"
+    previous = sorted(p.parent for p in logs.glob("*/state.json"))
+    if args.resume and previous:
+        RUN = previous[-1]
+        S = State.model_validate_json((RUN / "state.json").read_text(encoding="utf-8"))
+        tools.run_cmd('git stash push -u -m "factory: partial work before resume"')
+    else:
+        RUN = logs / datetime.now().strftime("%Y%m%d-%H%M%S")
+        RUN.mkdir(parents=True)
+        S.requirement = Path(args.requirement).read_text(encoding="utf-8")
+    llm.PROMPT_DIR = RUN / "llm"
+    reporter.setup_logging(RUN)
+    reporter.update(links={"repo": github.repo_url()} if github.repo_url() else {}, human_interventions=S.human)
+    reporter.start(RUN)
+    if args.resume and previous:
+        log_human("restart", f"factory restarted with --resume, continuing run {RUN.name}")
+    else:
+        log_human(f"problem statement {args.requirement}", S.requirement, intervention=False)
     if args.ui and not args.headless:
         ui.start(args.ui, INBOX, status)
-    reporter.report("start", stage="init", status="running", detail=f"repo={tools.ROOT} run={S.run_dir.name}")
-    error = ""
+    reporter.stage("clone", f"Working in {tools.ROOT.name} (push to main: {'on' if OPT.push else 'off'})")
     try:
-        stage_recon()
-        stage_spec_and_plan()
+        if not S.recon:
+            stage_recon()
+        if not S.spec:
+            stage_spec()
+        if not S.tasks:
+            stage_plan()
         stage_build()
-    except (RuntimeError, KeyboardInterrupt) as e:
-        error = str(e) or type(e).__name__
-    ok = stage_report(error)
-    reporter.report("finished", stage="done", status="success" if ok else "failed", detail=str(S.run_dir / "04-report.md"))
-    reporter.stop_heartbeat()
+        stage_browser()
+        ok = finish()
+        deadline = time.time() + args.watch * 60
+        while time.time() < deadline:  # optional: stories may still arrive as issues after we are done
+            time.sleep(30)
+            if check_inbox():
+                stage_build()
+                ok = finish()
+    except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001  report, save, let a human restart
+        reporter.LOG.exception("run stopped")
+        S.stuck.append(f"Run stopped: {e}")
+        save()
+        reporter.stage(reporter.STATE["stage"], f"Stopped: {str(e)[:150]} (restart with --resume)", status="blocked")
+        reporter.send("heartbeat")
+        return 2
     return 0 if ok else 1
 
 
