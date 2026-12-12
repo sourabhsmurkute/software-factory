@@ -19,11 +19,11 @@ from pydantic import BaseModel, Field
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parent
 load_dotenv(BASE / ".env")
-import browser, github, llm, reporter, tools, ui  # noqa: E402  (after load_dotenv so modules see the config)
+import browser, context, github, llm, reporter, tools, ui  # noqa: E402  (after load_dotenv so modules see the config)
 
 INBOX = BASE / "inbox"
 MAX_FIX = int(os.getenv("MAX_FIX_ATTEMPTS", "3"))
-CHECKS = ("test", "typecheck", "lint", "build")
+CHECKS = ("typecheck", "lint", "test", "build")  # compiler errors first: they are the most precise
 CONFIG_NAMES = {"package.json", "pnpm-workspace.yaml", "docker-compose.yml", "compose.yaml", "pyproject.toml",
                 "requirements.txt", "setup.py", "pytest.ini", "tox.ini", "makefile", "go.mod", "cargo.toml", "pom.xml",
                 "tsconfig.json", "vite.config.ts", "vitest.config.ts", "playwright.config.ts", "drizzle.config.ts",
@@ -191,6 +191,7 @@ def tail(text: str, n: int) -> str:
 def counts(output: str) -> dict:
     """Pass/fail counts from pytest, jest, vitest or mocha output (file/suite summary lines skipped)."""
     c = {"passed": 0, "failed": 0}
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)  # strip terminal colour codes
     for line in output.splitlines():
         if re.search(r"Test Files|Suites", line):
             continue
@@ -264,7 +265,7 @@ def stage_recon() -> None:
         for name, cmd in (("install", r.install_cmd), ("setup", r.setup_cmd)):
             if cmd:
                 reporter.update(now=f"recon: running {name}: {cmd}")
-                code, out = tools.run_cmd(cmd, timeout=1200)
+                code, out = tools.run_cmd(cmd, timeout=int(os.getenv("INSTALL_TIMEOUT_SEC", "3600")))
                 if code != 0:
                     return False, f"{name} command `{cmd}` failed (exit {code}):\n{tail(out, 30)}"
         base = {}
@@ -428,6 +429,7 @@ def verify() -> tuple[bool, str]:
         if not cmd or not b:
             continue
         code, out = tools.run_cmd(cmd, timeout=900)
+        out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out)  # colour codes only waste the model's context
         if c == "test":
             n = counts(out)
             reporter.update(tests=n)
@@ -477,18 +479,26 @@ def run_task(task: Task) -> None:
     snapshot = {p: tools.read_file(p, 10**7) for p in task.files_to_change + existing_tests}
     test_paths: list[str] = []
     out = ""
+
+    def grounding(paths: list[str]) -> str:
+        """Read-only related files + what the imported libraries really export."""
+        rel = context.related_files(paths)
+        return (f"\n\nRELATED FILES (read-only, for reference; do not return them):{show(rel)}" if rel else "") + \
+            context.library_exports(paths + rel)
+
     try:
         reporter.update(now=f"{task.id}: writing the test first")  # a. tester (test-first)
-        tests = ask("tester", f"{ctx}\n\nEXISTING TEST FILES: {existing_tests[:80]}\n{show(mentioned + task.files_to_change)}",
-                    FileSet, rules=rules)
+        tests = ask("tester", f"{ctx}\n\nEXISTING TEST FILES: {existing_tests[:80]}\n{show(mentioned + task.files_to_change)}"
+                    f"{grounding(mentioned + task.files_to_change)}", FileSet, rules=rules)
         test_paths = [f.path.replace("\\", "/") for f in tests.files if is_test(f.path) and f.path not in task.files_to_change]
         snapshot.update({p: tools.read_file(p, 10**7) for p in test_paths if p not in snapshot})
         task.tests = write_allowed(tests, set(test_paths))
         reporter.update(now=f"{task.id}: implementing {', '.join(task.files_to_change)}")  # b. builder
-        build = ask("builder", f"{ctx}\n\nCURRENT FILES:{show(task.files_to_change)}\n\nTESTS:{show(test_paths)}",
-                    FileSet, rules=rules)
+        build = ask("builder", f"{ctx}\n\nCURRENT FILES:{show(task.files_to_change)}\n\nTESTS:{show(test_paths)}"
+                    f"{grounding(task.files_to_change + test_paths)}", FileSet, rules=rules)
         write_allowed(build, set(task.files_to_change))
         allowed, seen, reviews = set(task.files_to_change) | set(test_paths), [], 0  # c. verify, review, fix
+        history = "\n\nPREVIOUS FIX ATTEMPTS:"
         for attempt in range(MAX_FIX + 1):
             task.attempts = attempt
             reporter.update(now=f"{task.id}: running tests, types, lint, build")
@@ -512,9 +522,13 @@ def run_task(task: Task) -> None:
                     task.status = "failed"
                     break
             reporter.stage("build", f"{task.id}: fixing (attempt {attempt + 1}/{MAX_FIX})")
-            fix = ask("fixer", f"{ctx}\n\nALLOWED FILES:{show(sorted(allowed))}\n\nPROBLEM (last 150 lines):\n"
-                      f"{tail(out, 150)}", FileSet, rules=rules)
+            before = {p: tools.read_file(p, 10**7) for p in allowed}
+            fix = ask("fixer", f"{ctx}\n\nALLOWED FILES:{show(sorted(allowed))}{grounding(sorted(allowed))}"
+                      f"{history}\n\nPROBLEM (last 150 lines):\n{tail(out, 150)}", FileSet, rules=rules)
             write_allowed(fix, allowed)
+            changed = [p for p in allowed if tools.read_file(p, 10**7) != before[p]]
+            history += (f"\n- Fix attempt {attempt + 1} changed {', '.join(changed) or 'NOTHING'}; the checks still "
+                        "failed afterwards, so do something different this time.")
     except RuntimeError as e:
         task.status, out = "failed", str(e)
     if task.status != "done":  # keep main green: roll back this task's edits

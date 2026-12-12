@@ -12,3 +12,5 @@ CI workflow). Use an empty string for a command that does not apply. Never inven
 - app_url: the URL where the web app answers once started (e.g. http://localhost:5173).
 - e2e_cmd: the repo's browser/end-to-end test command (e.g. Playwright) if it has one, else empty.
 key_files: the 3-8 files most relevant to understanding the code.
+The network may be slow: for pnpm, prefer `pnpm install --frozen-lockfile --network-concurrency 64` when a lockfile
+exists (plain `pnpm install --network-concurrency 64` otherwise).
