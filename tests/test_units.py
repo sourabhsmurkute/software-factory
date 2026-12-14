@@ -48,3 +48,27 @@ def test_reporter(tmp_path):
     got = requests.get("http://127.0.0.1:8765/").json()[-1]
     assert got["type"] == "heartbeat" and got["stage"] in got["stages"] and got["status"] == "working"
     assert got["usage"]["by_model"][0]["model"] == "mock" and "llm_calls" in got["usage"]
+
+def test_tasks_that_need_a_failed_task_are_skipped(monkeypatch, tmp_path):
+    import run
+
+    ran = []
+
+    def fake_run_task(task):          # stands in for the real tester/builder/fixer: no model needed
+        ran.append(task.id)
+        task.status = "failed" if task.id == "T1" else "done"
+
+    monkeypatch.setattr(run, "run_task", fake_run_task)
+    monkeypatch.setattr(run, "check_inbox", lambda: False)   # no GitHub / inbox during the test
+    monkeypatch.setattr(run, "RUN", tmp_path)                # logs go to a temporary folder
+
+    def task(task_id, needs=()):
+        return run.Task(id=task_id, title=task_id, files_to_change=["a.py"], criteria_ids=["AC1"],
+                        test_to_write="-", depends_on=list(needs))
+
+    run.S = run.State(tasks=[task("T1"), task("T2", ["T1"]), task("T3", ["T2"]), task("T4")])
+    run.stage_build()
+
+    assert ran == ["T1", "T4"]                                   # T2 and T3 never ran
+    assert [t.status for t in run.S.tasks] == ["failed", "blocked", "blocked", "done"]
+    assert "T2" in "\n".join(run.S.stuck)                        # it is written down for FACTORY.md

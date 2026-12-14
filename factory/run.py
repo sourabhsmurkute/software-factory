@@ -70,6 +70,7 @@ class Task(BaseModel):
     title: str
     files_to_change: list[str] = Field(min_length=1, max_length=3)
     criteria_ids: list[str]
+    depends_on: list[str] = []    # ids of tasks that must be done first
     test_to_write: str
     status: str = "todo"  # todo | done | failed | replan
     attempts: int = 0
@@ -587,6 +588,14 @@ def stage_build() -> None:
         task = next((t for t in S.tasks if t.status == "todo"), None)
         if task is None:
             break
+        failed = [d for d in task.depends_on
+             if any(t.id == d and t.status in ("failed", "blocked") for t in S.tasks)]
+        if failed:
+            task.status = "blocked"
+            task.note = f"skipped: depends on {', '.join(failed)}, which did not succeed"
+            S.stuck.append(f"{task.id} ({task.title}) {task.note}")
+            gate(f"build:{task.id}", False, task.note)
+            continue
         run_task(task)
     handoff("03-build.json", Plan(tasks=S.tasks))
 
